@@ -2116,6 +2116,9 @@ pub(crate) async fn send_loop(
 /// Rate limits the number of incoming packets from individual IPs to 1 packet/second
 const MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP: usize = 60usize;
 
+/// Bound the counters allocated before validating packets from spoofable UDP addresses.
+const MAX_TRACKED_INCOMING_IPS: u32 = 16_384;
+
 /// Continuously awaits new incoming messages and sends them back through the channel.
 ///
 /// The receive loop enforces primitive rate limiting for IPs to prevent message spams from
@@ -2225,12 +2228,8 @@ impl IngressHandler {
 /// This is used to discard duplicated packets and rate limit messages from the same source.
 #[derive(Debug)]
 struct ReceiveCache {
-    /// keeps track of how many messages we've received from a given IP address since the last
-    /// tick.
-    ///
-    /// This is used to count the number of messages received from a given IP address within an
-    /// interval.
-    ip_messages: HashMap<IpAddr, usize>,
+    /// Per-IP packet counters, evicting the least recently seen source at capacity.
+    ip_messages: schnellru::LruMap<IpAddr, usize>,
     /// Valid packet hashes paired with their canonical source IP.
     ///
     /// A replay from another IP must not suppress the genuine packet from the expected source.
@@ -2238,25 +2237,24 @@ struct ReceiveCache {
 }
 
 impl ReceiveCache {
-    /// Updates the counter for each IP address and removes IPs that have exceeded the limit.
-    ///
-    /// This will decrement the counter for each IP address and remove IPs that have reached 0.
+    /// Decays counters without changing the order of the remaining entries.
     fn tick_ips(&mut self, tick: usize) {
-        self.ip_messages.retain(|_, count| {
-            if let Some(reset) = count.checked_sub(tick) {
-                *count = reset;
-                true
-            } else {
-                false
+        // Rotate each original entry once, from oldest to newest.
+        for _ in 0..self.ip_messages.len() {
+            if let Some((ip, count)) = self.ip_messages.pop_oldest() &&
+                let Some(remaining) = count.checked_sub(tick)
+            {
+                self.ip_messages.insert(ip, remaining);
             }
-        });
+        }
     }
 
     /// Increases the counter for the given IP address and returns the new count.
     fn inc_ip(&mut self, ip: IpAddr) -> usize {
-        let ctn = self.ip_messages.entry(ip).or_default();
-        *ctn = ctn.saturating_add(1);
-        *ctn
+        self.ip_messages.get_or_insert(ip, usize::default).map_or(1, |count| {
+            *count = count.saturating_add(1);
+            *count
+        })
     }
 
     /// Returns true if we previously received the packet from this IP.
@@ -2275,7 +2273,7 @@ impl ReceiveCache {
 impl Default for ReceiveCache {
     fn default() -> Self {
         Self {
-            ip_messages: Default::default(),
+            ip_messages: schnellru::LruMap::new(schnellru::ByLength::new(MAX_TRACKED_INCOMING_IPS)),
             unique_packets: schnellru::LruMap::new(schnellru::ByLength::new(32)),
         }
     }
@@ -2709,6 +2707,41 @@ mod tests {
     use secp256k1::SECP256K1;
     use std::{future::poll_fn, net::Ipv6Addr};
 
+    #[test]
+    fn test_ip_counter_limit_and_decay() {
+        let mut cache = ReceiveCache::default();
+        let ip = |i: u32| IpAddr::from(Ipv4Addr::from(i));
+        let busy = ip(0);
+        let limit = MAX_TRACKED_INCOMING_IPS;
+        let tick = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP / 2;
+
+        for _ in 0..=MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP {
+            cache.inc_ip(busy);
+        }
+        for i in 1..limit {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+
+        // Refresh the busy source before another IP displaces the oldest counter.
+        let count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 2;
+        assert_eq!(cache.inc_ip(busy), count);
+        assert_eq!(cache.inc_ip(ip(limit)), 1);
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+        assert_eq!(cache.ip_messages.peek(&ip(1)), None);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&count));
+
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.len(), 1);
+        let other = ip(1);
+        for _ in 0..tick {
+            cache.inc_ip(other);
+        }
+        assert_eq!(cache.inc_ip(busy), count - tick + 1);
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.peek_oldest(), Some((&other, &0)));
+        assert_eq!(cache.ip_messages.peek_newest(), Some((&busy, &(count + 1 - 2 * tick))));
+    }
+
     #[tokio::test]
     async fn test_duplicate_packet_rejected_without_decoding() {
         let secret_key = SecretKey::new(&mut rand_08::thread_rng());
@@ -2725,6 +2758,16 @@ mod tests {
         });
         let (packet, hash) = msg.encode(&remote_key);
         let src = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped(), 30303));
+
+        // A throttled source can send a valid packet again after eviction.
+        for _ in 0..MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP {
+            handler.cache.inc_ip(src.ip());
+        }
+        handler.handle_packet(&packet, src).await;
+        assert_matches::assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        for i in 0..MAX_TRACKED_INCOMING_IPS {
+            handler.cache.inc_ip(Ipv4Addr::from(i).into());
+        }
 
         handler.handle_packet(&packet, src).await;
         assert!(matches!(rx.try_recv(), Ok(IngressEvent::Packet(_, _))));
