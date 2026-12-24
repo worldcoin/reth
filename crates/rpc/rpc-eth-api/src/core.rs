@@ -90,8 +90,8 @@ pub trait EthApi<
     ///
     /// See the `eth_capabilities` execution API proposal:
     /// <https://github.com/ethereum/execution-apis/pull/755>.
-    #[method(name = "capabilities", blocking)]
-    fn capabilities(&self) -> RpcResult<EthCapabilities>;
+    #[method(name = "capabilities")]
+    async fn capabilities(&self) -> RpcResult<EthCapabilities>;
 
     /// Returns information about a block by hash.
     #[method(name = "getBlockByHash")]
@@ -506,9 +506,15 @@ where
     }
 
     /// Handler for: `eth_capabilities`
-    fn capabilities(&self) -> RpcResult<EthCapabilities> {
+    async fn capabilities(&self) -> RpcResult<EthCapabilities> {
         trace!(target: "rpc::eth", "Serving eth_capabilities");
-        EthApiSpec::capabilities(self).to_rpc_result()
+        let permit =
+            self.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+        self.spawn_blocking_io(move |this| {
+            let _permit = permit;
+            Ok(EthApiSpec::capabilities(&this).to_rpc_result())
+        })
+        .await?
     }
 
     /// Handler for: `eth_getBlockByHash`
