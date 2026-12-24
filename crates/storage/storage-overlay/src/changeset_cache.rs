@@ -21,9 +21,12 @@ use reth_storage_api::{
     StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
-use reth_trie::trie_cursor::{InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory};
+use reth_trie::{
+    trie_cursor::{InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory},
+    HashedPostStateSorted, TrieInputSorted,
+};
 use reth_trie_common::updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted};
-use reth_trie_db::{DatabaseTrieCursorFactory, TrieTableAdapter};
+use reth_trie_db::{DatabaseHashedPostState, DatabaseTrieCursorFactory, TrieTableAdapter};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::RangeInclusive,
@@ -32,9 +35,12 @@ use std::{
 use tracing::{debug, warn};
 
 #[cfg(test)]
-use reth_trie::{changesets::compute_trie_changesets, HashedPostStateSorted, TrieInputSorted};
+use reth_trie::changesets::compute_trie_changesets;
 #[cfg(test)]
-use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseHashedPostState, DatabaseStateRoot};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseStateRoot};
+
+// Bound the one retained reorg suffix independently of reorg depth.
+const MAX_HASHED_SUFFIX_UPDATES: usize = 131_072;
 
 /// Computes block trie updates using the changeset cache.
 ///
@@ -356,49 +362,69 @@ impl ChangesetCache {
             provider.cached_storage_settings().is_v2(),
         );
 
-        // Reverts for the blocks above the range rebuild the trie at its end. Reuse them from the
-        // cache, so walking a reorg down one block at a time rewinds each block once rather than
-        // rewinding every block above it again.
-        let suffix_reverts = if end_block < finish.number {
+        let suffix = if end_block < finish.number {
             let suffix_range = (end_block + 1)..=finish.number;
-            let suffix_reverts = match self.get_cached_range(
+            let suffix_key = ChangesetRangeKey::new(end_block + 1, finish.number, finish.hash);
+            let (nodes, state) = match self.get_cached_range(
                 provider,
                 suffix_range.clone(),
                 finish.hash,
                 write_reverts_to_cache,
             )? {
-                Some(suffix_reverts) => suffix_reverts,
+                Some(nodes) => {
+                    let cached = self
+                        .inner
+                        .read()
+                        .hashed_suffix
+                        .as_ref()
+                        .filter(|(key, _)| *key == suffix_key)
+                        .map(|(_, state)| Arc::clone(state));
+                    let state = match cached {
+                        Some(state) => {
+                            debug!(
+                                target: "trie::changeset_cache",
+                                ?suffix_key,
+                                "Reused hashed state for cached trie suffix"
+                            );
+                            state
+                        }
+                        None => {
+                            Arc::new(HashedPostStateSorted::from_reverts(provider, suffix_range)?)
+                        }
+                    };
+                    (nodes, state)
+                }
                 None => {
-                    let suffix_reverts = Arc::new(reth_trie_db::compute_range_trie_changesets(
+                    let (nodes, state) = reth_trie_db::compute_range_trie_changesets_with_suffix(
                         provider,
                         &state_trie_provider,
                         &forward_updates,
                         suffix_range,
                         finish.number,
-                    )?);
+                        None,
+                    )?;
+                    let nodes = Arc::new(nodes);
                     if write_reverts_to_cache {
-                        self.inner.write().insert(
-                            ChangesetRangeKey::new(end_block + 1, finish.number, finish.hash),
-                            Arc::clone(&suffix_reverts),
-                        );
+                        self.inner.write().insert(suffix_key, Arc::clone(&nodes));
                     }
-                    suffix_reverts
+                    (nodes, state)
                 }
             };
-            Some(suffix_reverts)
+            Some(TrieInputSorted::new(nodes, state, Default::default()))
         } else {
             None
         };
 
-        let accumulated_reverts =
-            Arc::new(reth_trie_db::compute_range_trie_changesets_with_suffix(
+        let (accumulated_reverts, hashed_reverts) =
+            reth_trie_db::compute_range_trie_changesets_with_suffix(
                 provider,
                 &state_trie_provider,
                 &forward_updates,
                 start_block..=end_block,
                 finish.number,
-                suffix_reverts.as_deref(),
-            )?);
+                suffix,
+            )?;
+        let accumulated_reverts = Arc::new(accumulated_reverts);
 
         let elapsed = timer.elapsed();
 
@@ -418,10 +444,18 @@ impl ChangesetCache {
         );
 
         if write_reverts_to_cache {
-            self.inner.write().insert(
+            let mut inner = self.inner.write();
+            inner.insert(
                 ChangesetRangeKey::new(start_block, end_block, end_block_hash),
                 Arc::clone(&accumulated_reverts),
             );
+            if start_block == end_block {
+                inner.hashed_suffix = (hashed_reverts.total_len() <= MAX_HASHED_SUFFIX_UPDATES)
+                    .then_some((
+                        ChangesetRangeKey::new(start_block, finish.number, finish.hash),
+                        hashed_reverts,
+                    ));
+            }
         }
 
         Ok(accumulated_reverts)
@@ -612,6 +646,9 @@ struct ChangesetCacheInner {
     /// Range start block to cache keys mapping for eviction.
     range_starts: BTreeMap<BlockNumber, Vec<ChangesetRangeKey>>,
 
+    /// Hashed-state reverts through Finish from the last single-block computation.
+    hashed_suffix: Option<(ChangesetRangeKey, Arc<HashedPostStateSorted>)>,
+
     /// Metrics for monitoring cache behavior
     metrics: ChangesetCacheMetrics,
 }
@@ -648,7 +685,12 @@ impl ChangesetCacheInner {
     /// The cache has no capacity limit and relies on explicit eviction
     /// via the `evict()` method to manage memory usage.
     fn new() -> Self {
-        Self { entries: HashMap::new(), range_starts: BTreeMap::new(), metrics: Default::default() }
+        Self {
+            entries: HashMap::new(),
+            range_starts: BTreeMap::new(),
+            hashed_suffix: None,
+            metrics: Default::default(),
+        }
     }
 
     fn get(&self, key: &ChangesetRangeKey) -> Option<Arc<TrieUpdatesSorted>> {
@@ -716,6 +758,10 @@ impl ChangesetCacheInner {
             cache_size_before = self.entries.len(),
             "Starting cache eviction"
         );
+
+        if self.hashed_suffix.as_ref().is_some_and(|(key, _)| key.start_block < up_to_block) {
+            self.hashed_suffix = None;
+        }
 
         // Find all block numbers that should be evicted (< up_to_block)
         let range_starts_to_evict: Vec<u64> =
@@ -1417,6 +1463,36 @@ mod tests {
         let inner = cache.inner.read();
         assert_eq!(inner.entries.len(), 3);
         assert!(inner.entries.contains_key(&ChangesetRangeKey::single(3, finish.hash)));
+        let (key, state) = inner.hashed_suffix.as_ref().unwrap();
+        assert_eq!(*key, ChangesetRangeKey::new(2, 3, finish.hash));
+        assert_eq!(**state, HashedPostStateSorted::from_reverts(&*provider, 2..=3).unwrap());
+        drop(inner);
+
+        let without_retention = cache
+            .get_or_compute_range(
+                &overlay_manager,
+                &*provider,
+                1..=1,
+                partial_state_trie,
+                finish,
+                false,
+            )
+            .unwrap();
+        assert_eq!(*without_retention, legacy_compute_block_trie_changesets(&*provider, 1));
+        assert_eq!(cache.inner.read().hashed_suffix.as_ref().unwrap().0.start_block, 2);
+
+        let older = cache
+            .get_or_compute(&overlay_manager, &*provider, 1, partial_state_trie, finish)
+            .unwrap();
+        assert_eq!(*older, *without_retention);
+        let inner = cache.inner.read();
+        let (key, state) = inner.hashed_suffix.as_ref().unwrap();
+        assert_eq!(*key, ChangesetRangeKey::new(1, 3, finish.hash));
+        assert_eq!(**state, HashedPostStateSorted::from_reverts(&*provider, 1..=3).unwrap());
+        drop(inner);
+
+        cache.evict(2);
+        assert!(cache.inner.read().hashed_suffix.is_none());
     }
 
     #[test]

@@ -79,15 +79,15 @@ where
         db_tip_block,
         None,
     )
+    .map(|(reverts, _)| reverts)
 }
 
 /// Computes aggregate trie changesets for an inclusive block range, like
 /// [`compute_range_trie_changesets`], reusing known reverts for the blocks above it.
 ///
-/// `suffix_reverts`, when given, must be the aggregate trie changesets of
-/// `range.end() + 1..=db_tip_block`, as [`compute_range_trie_changesets`] returns them. They
-/// restore the trie to its state at the end of `range`, so the blocks above `range` are not
-/// rewound again. It is ignored when `range` ends at `db_tip_block`.
+/// `suffix`, when given, must contain the trie and hashed state reverts for
+/// `range.end() + 1..=db_tip_block`. It is ignored when `range` ends at `db_tip_block`.
+/// The returned hashed state restores the database tip to immediately before the input range.
 ///
 /// # Errors
 ///
@@ -99,8 +99,8 @@ pub fn compute_range_trie_changesets_with_suffix<Provider, StateTrieProvider>(
     forward_updates: &[(BlockNumber, Arc<TrieUpdatesSorted>)],
     range: RangeInclusive<BlockNumber>,
     db_tip_block: BlockNumber,
-    suffix_reverts: Option<&TrieUpdatesSorted>,
-) -> Result<TrieUpdatesSorted, ProviderError>
+    suffix: Option<TrieInputSorted>,
+) -> Result<(TrieUpdatesSorted, Arc<HashedPostStateSorted>), ProviderError>
 where
     Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
@@ -111,7 +111,7 @@ where
     );
 
     if range.is_empty() {
-        return Ok(TrieUpdatesSorted::default())
+        return Ok(Default::default())
     }
 
     let start_block = *range.start();
@@ -135,14 +135,8 @@ where
     let mut overlay = TrieInputSorted::default();
     // Rewind later blocks to reconstruct the trie at the end of the requested range.
     if end_block < db_tip_block {
-        if let Some(suffix_reverts) = suffix_reverts {
-            // The suffix reverts are exactly the trie nodes the rewind below would accumulate,
-            // so only the hashed state needs to be reverted.
-            overlay.state = Arc::new(HashedPostStateSorted::from_reverts(
-                provider,
-                (end_block + 1)..=db_tip_block,
-            )?);
-            overlay.nodes = Arc::new(suffix_reverts.clone());
+        if let Some(suffix) = suffix {
+            overlay = suffix;
         } else {
             rewind_trie_range(
                 provider,
@@ -175,7 +169,7 @@ where
         "Computed range trie changesets successfully"
     );
 
-    Ok(reverts)
+    Ok((reverts, overlay.state))
 }
 
 /// Rewinds the current state and trie views, accumulating changesets when `reverts` is `Some`.
