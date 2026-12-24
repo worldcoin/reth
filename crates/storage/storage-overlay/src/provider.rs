@@ -319,6 +319,13 @@ where
         if let Some(overlay) = state_trie_overlay.get() {
             return Ok(overlay)
         }
+        // An exact overlay at the same snapshot also serves root-only and proof reads.
+        if !trie_changesets &&
+            let Some(overlay) = self.state_trie_overlay_with_trie_changesets.get() &&
+            !overlay.skipped_for_reused_sparse_trie()
+        {
+            return Ok(overlay)
+        }
 
         let (state_trie_tip_block, finish_tip_block) = database_state_frontiers(self.provider())?;
         let build = || {
@@ -332,8 +339,15 @@ where
                     trie_changesets,
                 )
         };
-        let overlay = match &self.state_trie_overlay_cache {
-            Some(cache) => match cache.entry((
+        let cached_exact =
+            self.state_trie_overlay_cache.as_ref().filter(|_| !trie_changesets).and_then(|cache| {
+                cache
+                    .get(&(state_trie_tip_block.hash, finish_tip_block.hash, true))
+                    .map(|overlay| overlay.clone())
+            });
+        let overlay = match (&self.state_trie_overlay_cache, cached_exact) {
+            (_, Some(overlay)) => overlay,
+            (Some(cache), None) => match cache.entry((
                 state_trie_tip_block.hash,
                 finish_tip_block.hash,
                 trie_changesets,
@@ -348,7 +362,7 @@ where
                     overlay
                 }
             },
-            None => build()?,
+            (None, None) => build()?,
         };
         let _ = state_trie_overlay.set(overlay);
         Ok(state_trie_overlay.get().expect("state trie overlay was just initialized"))
@@ -1096,7 +1110,7 @@ struct HistoricalFallback {
     storage_history_block_number: Option<BlockNumber>,
 }
 
-type DbStateRoot<'a, TX, A> =
+pub(crate) type DbStateRoot<'a, TX, A> =
     StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 type DbStorageRoot<'a, TX, A> =
     StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
@@ -1306,6 +1320,28 @@ mod tests {
         provider.state_trie_overlay(true).unwrap();
 
         assert_eq!(state_provider_factory.state_trie_overlay_cache.len(), 2);
+    }
+
+    #[test]
+    fn root_only_reads_reuse_exact_overlay_at_the_same_frontiers() {
+        let (factory, blocks) = setup_frontiers(1, 3);
+        let manager = OverlayManager::default();
+        for block in &blocks[2..=3] {
+            manager.insert_block(block.clone());
+        }
+        let state_provider_factory = OverlayStateProviderFactory::new(
+            factory,
+            manager.overlay_builder(blocks[3].recovered_block().hash()),
+        );
+        let writer = state_provider_factory.database_provider_ro().unwrap();
+        let exact = writer.state_trie_overlay(true).unwrap();
+        assert!(std::ptr::eq(exact, writer.state_trie_overlay(false).unwrap()));
+
+        let reader = state_provider_factory.database_provider_ro().unwrap();
+        let reused = reader.state_trie_overlay(false).unwrap();
+        assert!(Arc::ptr_eq(&exact.input().nodes, &reused.input().nodes));
+        assert!(Arc::ptr_eq(&exact.input().state, &reused.input().state));
+        assert_eq!(state_provider_factory.state_trie_overlay_cache.len(), 1);
     }
 
     #[test]

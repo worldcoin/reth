@@ -310,24 +310,25 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
             // Rows are ordered by `BlockNumberAddress`, so all slots of one account arrive
             // consecutively and the address hash can be reused across them.
             let mut last_address: Option<(Address, B256)> = None;
-            for (BlockNumberAddress((_, address)), storage) in
-                provider.storage_changesets_range(start..=end_inclusive)?
-            {
-                if seen_storage_keys.insert((address, storage.key)) {
-                    let hashed_address = match last_address {
-                        Some((last, hashed)) if last == address => hashed,
-                        _ => {
-                            let hashed = keccak256(address);
-                            last_address = Some((address, hashed));
-                            hashed
-                        }
-                    };
-                    storages
-                        .entry(hashed_address)
-                        .or_default()
-                        .push((keccak256(storage.key), storage.value));
-                }
-            }
+            provider.visit_storage_changesets_range(
+                start..=end_inclusive,
+                |(BlockNumberAddress((_, address)), storage)| {
+                    if seen_storage_keys.insert((address, storage.key)) {
+                        let hashed_address = match last_address {
+                            Some((last, hashed)) if last == address => hashed,
+                            _ => {
+                                let hashed = keccak256(address);
+                                last_address = Some((address, hashed));
+                                hashed
+                            }
+                        };
+                        storages
+                            .entry(hashed_address)
+                            .or_default()
+                            .push((keccak256(storage.key), storage.value));
+                    }
+                },
+            )?;
         }
 
         // Sort storage slots and convert to HashedStorageSorted

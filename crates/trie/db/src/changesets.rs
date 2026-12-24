@@ -68,7 +68,41 @@ pub fn compute_range_trie_changesets<Provider, StateTrieProvider>(
     db_tip_block: BlockNumber,
 ) -> Result<TrieUpdatesSorted, ProviderError>
 where
-    Provider: ChangeSetReader + StorageChangeSetReader + BlockNumReader,
+    Provider: ChangeSetReader + StorageChangeSetReader,
+    StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
+{
+    compute_range_trie_changesets_with_suffix(
+        provider,
+        state_trie_provider,
+        forward_updates,
+        range,
+        db_tip_block,
+        None,
+    )
+    .map(|(reverts, _)| reverts)
+}
+
+/// Computes aggregate trie changesets for an inclusive block range, like
+/// [`compute_range_trie_changesets`], reusing known reverts for the blocks above it.
+///
+/// `suffix`, when given, must contain the trie and hashed state reverts for
+/// `range.end() + 1..=db_tip_block`. It is ignored when `range` ends at `db_tip_block`.
+/// The returned hashed state restores the database tip to immediately before the input range.
+///
+/// # Errors
+///
+/// Returns an error if the range exceeds `db_tip_block`, database access fails, or state root
+/// computation fails.
+pub fn compute_range_trie_changesets_with_suffix<Provider, StateTrieProvider>(
+    provider: &Provider,
+    state_trie_provider: &StateTrieProvider,
+    forward_updates: &[(BlockNumber, Arc<TrieUpdatesSorted>)],
+    range: RangeInclusive<BlockNumber>,
+    db_tip_block: BlockNumber,
+    suffix: Option<TrieInputSorted>,
+) -> Result<(TrieUpdatesSorted, Arc<HashedPostStateSorted>), ProviderError>
+where
+    Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
 {
     debug_assert!(
@@ -77,7 +111,7 @@ where
     );
 
     if range.is_empty() {
-        return Ok(TrieUpdatesSorted::default())
+        return Ok(Default::default())
     }
 
     let start_block = *range.start();
@@ -101,14 +135,18 @@ where
     let mut overlay = TrieInputSorted::default();
     // Rewind later blocks to reconstruct the trie at the end of the requested range.
     if end_block < db_tip_block {
-        rewind_trie_range(
-            provider,
-            state_trie_provider,
-            forward_updates,
-            (end_block + 1)..=db_tip_block,
-            &mut overlay,
-            &mut None,
-        )?;
+        if let Some(suffix) = suffix {
+            overlay = suffix;
+        } else {
+            rewind_trie_range(
+                provider,
+                state_trie_provider,
+                forward_updates,
+                (end_block + 1)..=db_tip_block,
+                &mut overlay,
+                &mut None,
+            )?;
+        }
     }
 
     let mut reverts = Some(TrieUpdatesSorted::default());
@@ -131,7 +169,7 @@ where
         "Computed range trie changesets successfully"
     );
 
-    Ok(reverts)
+    Ok((reverts, overlay.state))
 }
 
 /// Rewinds the current state and trie views, accumulating changesets when `reverts` is `Some`.
@@ -144,7 +182,7 @@ fn rewind_trie_range<Provider, StateTrieProvider>(
     reverts: &mut Option<TrieUpdatesSorted>,
 ) -> Result<(), ProviderError>
 where
-    Provider: ChangeSetReader + StorageChangeSetReader + BlockNumReader,
+    Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
 {
     let mut end = *blocks.end();

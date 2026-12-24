@@ -118,6 +118,52 @@ mod tests {
         assert!(account.is_none());
     }
 
+    #[tokio::test]
+    async fn test_get_account_waits_for_proof_permit() {
+        let address = Address::with_last_byte(1);
+        let provider = MockEthProvider::default();
+        provider.extend_accounts(AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(1, U256::from(1337)),
+        )]));
+        provider.add_block(B256::ZERO, Block::default());
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let eth_api = EthApi::builder(provider, testing_pool(), NoopNetwork::default(), evm_config)
+            .proof_permits(1)
+            .build();
+
+        let held = eth_api.acquire_owned_tracing().await.unwrap();
+        let mut account = Box::pin(eth_api.get_account(address, BlockId::latest()));
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut account).await.is_err());
+        drop(held);
+
+        let account =
+            tokio::time::timeout(Duration::from_secs(5), account).await.unwrap().unwrap().unwrap();
+        assert_eq!(account.nonce, 1);
+        assert_eq!(account.balance, U256::from(1337));
+    }
+
+    #[tokio::test]
+    async fn test_capabilities_waits_for_blocking_io_permit() {
+        let provider = MockEthProvider::default();
+        let hash = B256::with_last_byte(1);
+        let mut block = Block::default();
+        block.header.number = 1;
+        provider.add_block(hash, block);
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let eth_api = EthApi::builder(provider, testing_pool(), NoopNetwork::default(), evm_config)
+            .max_blocking_io_requests(1)
+            .build();
+        let held = eth_api.acquire_owned_blocking_io().await.unwrap();
+        let mut capabilities = Box::pin(reth_rpc_eth_api::EthApiServer::capabilities(&eth_api));
+        assert!(futures::poll!(&mut capabilities).is_pending());
+        drop(held);
+        let capabilities =
+            tokio::time::timeout(Duration::from_secs(5), capabilities).await.unwrap().unwrap();
+        assert_eq!(capabilities.head.number, 1);
+        assert_eq!(capabilities.head.hash, hash);
+    }
+
     #[test]
     fn test_get_proof_key_cap() {
         let eth_api = noop_eth_api();

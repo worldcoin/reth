@@ -1,5 +1,6 @@
 use crate::{
     manager::{OverlayCacheConfig, StateTrieOverlayError},
+    provider::DbStateRoot,
     OverlayManager,
 };
 use alloy_eips::BlockNumHash;
@@ -22,7 +23,7 @@ use reth_storage_api::{
 };
 use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInputSorted};
 use reth_trie_common::bundle_state::BundleState;
-use reth_trie_db::DatabaseHashedPostState;
+use reth_trie_db::{DatabaseHashedPostState, DatabaseStateRoot};
 use std::{
     io::Error,
     ops::RangeInclusive,
@@ -455,18 +456,58 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Collecting trie reverts for overlay state provider"
                 );
 
+                let mut hashed_state_reverts = {
+                    let _guard =
+                        debug_span!(target: "storage::overlay", "retrieving_hashed_state_reverts")
+                            .entered();
+                    let start = Instant::now();
+                    let res = HashedPostStateSorted::from_reverts(provider, revert_blocks.clone())?;
+                    retrieve_hashed_state_reverts_duration = start.elapsed();
+                    res
+                };
+
                 // Trie updates applied directly over the on-disk trie. With trie changesets these
                 // are exact reverts down to the anchor's trie; without them they are the in-memory
                 // nodes up to Finish (or nothing when the trie is already at Finish), and the
                 // prefix sets cover every key that differs from the anchor.
-                let base_trie_updates = if trie_changesets {
+                let base_trie_updates = if trie_changesets &&
+                    state_trie_tip_block == finish_tip_block &&
+                    self.parent_hash == anchor.hash
+                {
+                    // This overlay is applied directly to Finish. Nodes absent from both Finish
+                    // and the canonical anchor cannot affect that view.
+                    let start = Instant::now();
+                    let state = Arc::new(std::mem::take(&mut hashed_state_reverts));
+                    let input = TrieInputSorted::new(
+                        Arc::default(),
+                        Arc::clone(&state),
+                        state.construct_prefix_sets(),
+                    );
+                    let (_, updates) = reth_trie_db::with_adapter!(provider, |A| {
+                        <DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes_with_updates(
+                            provider.tx(),
+                            input,
+                        )
+                    })
+                    .map_err(ProviderError::other)?;
+                    hashed_state_reverts = Arc::unwrap_or_clone(state);
+                    retrieve_trie_reverts_duration = start.elapsed();
+                    debug!(
+                        target: "storage::overlay",
+                        ?anchor,
+                        ?revert_blocks,
+                        elapsed = ?retrieve_trie_reverts_duration,
+                        "Reconstructed persisted ancestor trie from endpoint state"
+                    );
+                    Arc::new(updates.into_sorted())
+                } else if trie_changesets {
                     let _guard = debug_span!(target: "storage::overlay", "retrieving_trie_reverts")
                         .entered();
                     let start = Instant::now();
                     let accumulated_reverts =
                         self.overlay_manager.get_or_compute_cached_changesets_range_at_frontiers(
                             provider,
-                            revert_blocks.clone(),
+                            revert_blocks,
                             state_trie_tip_block,
                             finish_tip_block,
                             self.write_reverts_to_cache,
@@ -499,16 +540,6 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                         .map_err(ProviderError::other)?;
                     retrieve_trie_reverts_duration = start.elapsed();
                     nodes
-                };
-
-                let mut hashed_state_reverts = {
-                    let _guard =
-                        debug_span!(target: "storage::overlay", "retrieving_hashed_state_reverts")
-                            .entered();
-                    let start = Instant::now();
-                    let res = HashedPostStateSorted::from_reverts(provider, revert_blocks)?;
-                    retrieve_hashed_state_reverts_duration = start.elapsed();
-                    res
                 };
 
                 // Resolve overlays and extend reverts with them. If reverts are empty, use overlays

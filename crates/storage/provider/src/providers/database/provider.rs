@@ -1671,6 +1671,25 @@ impl<TX: DbTx, N: NodeTypes> StorageChangeSetReader for DatabaseProvider<TX, N> 
                 .collect()
         }
     }
+
+    fn visit_storage_changesets_range(
+        &self,
+        range: impl RangeBounds<BlockNumber>,
+        mut visit: impl FnMut((BlockNumberAddress, StorageEntry)),
+    ) -> ProviderResult<()> {
+        if self.cached_storage_settings().storage_v2 {
+            return self.static_file_provider.visit_storage_changesets_range(range, visit)
+        }
+
+        for entry in self
+            .tx
+            .cursor_dup_read::<tables::StorageChangeSets>()?
+            .walk_range(BlockNumberAddressRange::from(range))?
+        {
+            visit(entry?);
+        }
+        Ok(())
+    }
 }
 
 impl<TX: DbTx, N: NodeTypes> ChangeSetReader for DatabaseProvider<TX, N> {
