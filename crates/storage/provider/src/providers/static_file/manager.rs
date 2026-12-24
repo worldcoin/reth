@@ -2677,6 +2677,17 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
         let range = self.bound_range(range, StaticFileSegment::StorageChangeSets);
         self.walk_storage_changeset_range(range).collect()
     }
+
+    fn visit_storage_changesets_range(
+        &self,
+        range: impl RangeBounds<BlockNumber>,
+        mut visit: impl FnMut((BlockNumberAddress, StorageEntry)),
+    ) -> ProviderResult<()> {
+        for block_number in self.bound_range(range, StaticFileSegment::StorageChangeSets) {
+            self.storage_changeset(block_number)?.into_iter().for_each(&mut visit);
+        }
+        Ok(())
+    }
 }
 
 impl<N: NodePrimitives> StaticFileProvider<N> {

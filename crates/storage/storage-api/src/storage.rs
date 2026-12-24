@@ -58,6 +58,16 @@ pub trait StorageChangeSetReader: Send {
         range: impl core::ops::RangeBounds<BlockNumber>,
     ) -> ProviderResult<Vec<(reth_db_api::models::BlockNumberAddress, StorageEntry)>>;
 
+    /// Visits storage changesets in the same order as `storage_changesets_range`.
+    fn visit_storage_changesets_range(
+        &self,
+        range: impl core::ops::RangeBounds<BlockNumber>,
+        mut visit: impl FnMut((reth_db_api::models::BlockNumberAddress, StorageEntry)),
+    ) -> ProviderResult<()> {
+        self.storage_changesets_range(range)?.into_iter().for_each(&mut visit);
+        Ok(())
+    }
+
     /// Get storage changesets for a block as static-file rows.
     ///
     /// Default implementation uses `storage_changeset` and maps to `StorageBeforeTx`.

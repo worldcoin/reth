@@ -1096,7 +1096,7 @@ struct HistoricalFallback {
     storage_history_block_number: Option<BlockNumber>,
 }
 
-type DbStateRoot<'a, TX, A> =
+pub(crate) type DbStateRoot<'a, TX, A> =
     StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 type DbStorageRoot<'a, TX, A> =
     StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
