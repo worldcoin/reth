@@ -233,8 +233,7 @@ where
     chain_events: St,
     /// Payload events handler, used to broadcast and subscribe to payload events.
     payload_events: broadcast::Sender<Events<T>>,
-    /// We retain latest resolved payload just to make sure that we can handle repeating
-    /// requests for it gracefully.
+    /// Retains the latest resolved payload from a removed job for repeat requests.
     cached_payload_rx: watch::Receiver<Option<(PayloadId, BlockTimestamp, T::BuiltPayload)>>,
     /// Sender half of the cached payload channel.
     cached_payload_tx: watch::Sender<Option<(PayloadId, BlockTimestamp, T::BuiltPayload)>>,
@@ -356,7 +355,10 @@ where
                     payload_events.send(Events::BuiltPayload(payload.clone().into())).ok();
                 }
 
-                if let Ok(timestamp) = payload_timestamp {
+                // Retained jobs apply their own validity checks on each lookup.
+                if keep_alive == KeepPayloadJobAlive::No &&
+                    let Ok(timestamp) = payload_timestamp
+                {
                     let _ = cached_payload_tx.send(Some((id, timestamp, payload.clone().into())));
                 }
 
@@ -669,7 +671,7 @@ struct PayloadJobEntry<Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::test_payload_service;
+    use crate::test_utils::{test_payload_service, TestPayloadJobGenerator};
     use alloy_primitives::Address;
     use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -680,6 +682,35 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn service_caches_only_removed_jobs() {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            for retain_job in [false, true] {
+                let (service, handle) = PayloadBuilderService::<_, _, EthEngineTypes>::new(
+                    TestPayloadJobGenerator { retain_job },
+                    futures_util::stream::empty::<CanonStateNotification>(),
+                );
+                let cache = service.cached_payload_rx.clone();
+                let service = tokio::spawn(service);
+                let id = handle
+                    .send_new_payload(BuildNewPayload {
+                        attributes: EthPayloadAttributes { timestamp: 1, ..Default::default() },
+                        parent_hash: B256::ZERO,
+                        resources: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
+                assert_eq!(cache.borrow().is_some(), !retain_job);
+                assert_eq!(handle.best_payload(id).await.is_some(), retain_job);
+                handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
+                service.abort();
+            }
+        });
     }
 
     #[test]

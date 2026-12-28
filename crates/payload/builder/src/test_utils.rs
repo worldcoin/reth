@@ -48,7 +48,9 @@ where
 /// A [`PayloadJobGenerator`] for testing purposes
 #[derive(Debug, Default)]
 #[non_exhaustive]
-pub struct TestPayloadJobGenerator;
+pub struct TestPayloadJobGenerator {
+    pub(crate) retain_job: bool,
+}
 
 impl PayloadJobGenerator for TestPayloadJobGenerator {
     type Job = TestPayloadJob;
@@ -58,7 +60,7 @@ impl PayloadJobGenerator for TestPayloadJobGenerator {
         input: BuildNewPayload<EthPayloadAttributes>,
         _id: PayloadId,
     ) -> Result<Self::Job, PayloadBuilderError> {
-        Ok(TestPayloadJob { attr: input.attributes })
+        Ok(TestPayloadJob { attr: input.attributes, retain_job: self.retain_job })
     }
 }
 
@@ -66,6 +68,7 @@ impl PayloadJobGenerator for TestPayloadJobGenerator {
 #[derive(Debug)]
 pub struct TestPayloadJob {
     attr: EthPayloadAttributes,
+    retain_job: bool,
 }
 
 impl Future for TestPayloadJob {
@@ -104,6 +107,8 @@ impl PayloadJob for TestPayloadJob {
         _kind: PayloadKind,
     ) -> (Self::ResolvePayloadFuture, KeepPayloadJobAlive) {
         let fut = futures_util::future::ready(self.best_payload());
-        (fut, KeepPayloadJobAlive::No)
+        let keep_alive =
+            if self.retain_job { KeepPayloadJobAlive::Yes } else { KeepPayloadJobAlive::No };
+        (fut, keep_alive)
     }
 }
