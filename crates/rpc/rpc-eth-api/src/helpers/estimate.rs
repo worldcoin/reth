@@ -65,6 +65,7 @@ pub trait EstimateCall: Call {
         evm_env.version_mut().features.remove(
             EvmFeatures::FEE_CHARGE | EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP,
         );
+        evm_env.version_mut().memory_limit = self.evm_memory_limit();
 
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.as_mut().take_nonce();

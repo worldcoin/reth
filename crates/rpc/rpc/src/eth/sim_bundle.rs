@@ -321,6 +321,7 @@ where
                 .map_err(RethError::other)
                 .map_err(EthApiError::from_eth_err)?
         };
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
 
         let permit = self
             .eth_api()

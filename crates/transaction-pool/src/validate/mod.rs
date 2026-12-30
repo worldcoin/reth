@@ -8,7 +8,7 @@ use crate::{
     PriceBumpConfig,
 };
 use alloy_eips::eip7702::SignedAuthorization;
-use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
+use alloy_primitives::{map::B256Set, Address, Bytes, TxHash, B256, U256};
 use futures_util::future::Either;
 use reth_primitives_traits::{Block, Recovered, SealedBlock};
 use std::{fmt, fmt::Debug, future::Future, time::Instant};
@@ -23,6 +23,11 @@ pub use task::{TransactionValidationTaskExecutor, ValidationTask};
 
 /// Validation constants.
 pub use constants::{DEFAULT_MAX_TX_INPUT_BYTES, TX_SLOT_BYTE_SIZE};
+
+/// Estimated heap bytes per EIP-7702 authority, including hash table slack and four hash slots.
+pub(crate) const AUTHORITY_BOOKKEEPING_SIZE: usize = size_of::<SenderId>() +
+    2 * (2 * size_of::<(Address, SenderId)>() + size_of::<(SenderId, B256Set)>()) +
+    4 * size_of::<TxHash>();
 
 /// A Result type returned after checking a transaction's validity.
 #[derive(Debug)]
@@ -417,9 +422,10 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
         self.transaction.is_eip4844()
     }
 
-    /// The heap allocated size of this transaction.
+    /// The heap allocated size of this transaction and its EIP-7702 authority bookkeeping.
     pub(crate) fn size(&self) -> usize {
-        self.transaction.size()
+        let authorities = self.authority_ids.as_ref().map_or(0, Vec::len);
+        self.transaction.size() + authorities * AUTHORITY_BOOKKEEPING_SIZE
     }
 
     /// Returns the [`SignedAuthorization`] list of the transaction.

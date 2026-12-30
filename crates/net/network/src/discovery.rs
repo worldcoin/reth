@@ -40,6 +40,18 @@ pub const DEFAULT_MAX_CAPACITY_DISCOVERED_PEERS_CACHE: u32 = 10_000;
 /// Matches the default interval of discv4.
 const RESOLVE_EXTERNAL_IP_INTERVAL: Duration = Duration::from_secs(60 * 5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoverySource {
+    Discv4,
+    VerifiedEndpoint,
+}
+
+#[derive(Debug)]
+pub(crate) struct QueuedDiscoveryEvent {
+    pub(crate) event: DiscoveryEvent,
+    pub(crate) source: DiscoverySource,
+}
+
 /// An abstraction over the configured discovery protocol.
 ///
 /// Listens for new discovered nodes and emits events for discovered nodes and their
@@ -49,7 +61,7 @@ pub struct Discovery {
     /// All nodes discovered via discovery protocol.
     ///
     /// These nodes can be ephemeral and are updated via the discovery protocol.
-    discovered_nodes: LruMap<PeerId, PeerAddr>,
+    discovered_nodes: LruMap<PeerId, (PeerAddr, DiscoverySource)>,
     /// Local ENR of the discovery v4 service (discv5 ENR has same [`PeerId`]).
     local_enr: NodeRecord,
     /// Handler to interact with the Discovery v4 service
@@ -72,7 +84,7 @@ pub struct Discovery {
     /// The handle to the spawned DNS discovery service
     _dns_disc_service: Option<JoinHandle<()>>,
     /// Events buffered until polled.
-    queued_events: VecDeque<DiscoveryEvent>,
+    queued_events: VecDeque<QueuedDiscoveryEvent>,
     /// List of listeners subscribed to discovery events.
     discovery_listeners: Vec<mpsc::UnboundedSender<DiscoveryEvent>>,
     /// Resolves the external IP for discv5 when discv4 is disabled.
@@ -380,7 +392,12 @@ impl Discovery {
     }
 
     /// Processes an incoming [`NodeRecord`] update from a discovery service
-    fn on_node_record_update(&mut self, record: NodeRecord, fork_id: Option<ForkId>) {
+    fn on_node_record_update(
+        &mut self,
+        record: NodeRecord,
+        fork_id: Option<ForkId>,
+        source: DiscoverySource,
+    ) {
         let peer_id = record.id;
         let tcp_addr = record.tcp_addr();
         if tcp_addr.port() == 0 {
@@ -389,26 +406,39 @@ impl Discovery {
         }
         let udp_addr = record.udp_addr();
         let addr = PeerAddr::new(tcp_addr, Some(udp_addr));
-        _ =
-            self.discovered_nodes.get_or_insert(peer_id, || {
-                self.queued_events.push_back(DiscoveryEvent::NewNode(
-                    DiscoveredEvent::EventQueued { peer_id, addr, fork_id },
-                ));
-
-                addr
-            })
+        if self
+            .discovered_nodes
+            .get(&peer_id)
+            .is_some_and(|known| source == DiscoverySource::Discv4 || *known == (addr, source))
+        {
+            return
+        }
+        self.discovered_nodes.insert(peer_id, (addr, source));
+        self.queued_events.push_back(QueuedDiscoveryEvent {
+            event: DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued { peer_id, addr, fork_id }),
+            source,
+        });
     }
 
     fn on_discv4_update(&mut self, update: DiscoveryUpdate) {
         match update {
             DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
-                self.on_node_record_update(record, None);
+                self.on_node_record_update(record, None, DiscoverySource::Discv4);
             }
             DiscoveryUpdate::EnrForkId(node, fork_id) => {
-                self.queued_events.push_back(DiscoveryEvent::EnrForkId(node, fork_id))
+                self.queued_events.push_back(QueuedDiscoveryEvent {
+                    event: DiscoveryEvent::EnrForkId(node, fork_id),
+                    source: DiscoverySource::Discv4,
+                })
             }
             DiscoveryUpdate::Removed(peer_id) => {
-                self.discovered_nodes.remove(&peer_id);
+                if self
+                    .discovered_nodes
+                    .peek(&peer_id)
+                    .is_some_and(|(_, source)| *source == DiscoverySource::Discv4)
+                {
+                    self.discovered_nodes.remove(&peer_id);
+                }
             }
             DiscoveryUpdate::Batch(updates) => {
                 for update in updates {
@@ -418,11 +448,11 @@ impl Discovery {
         }
     }
 
-    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<DiscoveryEvent> {
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<QueuedDiscoveryEvent> {
         loop {
             // Drain all buffered events first
             if let Some(event) = self.queued_events.pop_front() {
-                self.notify_listeners(&event);
+                self.notify_listeners(&event.event);
                 return Poll::Ready(event)
             }
 
@@ -441,7 +471,11 @@ impl Discovery {
                     let Some(DiscoveredPeer { node_record, fork_id }) =
                         discv5.on_discv5_update(update)
                 {
-                    self.on_node_record_update(node_record, fork_id);
+                    self.on_node_record_update(
+                        node_record,
+                        fork_id,
+                        DiscoverySource::VerifiedEndpoint,
+                    );
                 }
             }
 
@@ -456,7 +490,11 @@ impl Discovery {
                         "failed adding node discovered by dns to discv5"
                     );
                 }
-                self.on_node_record_update(update.node_record, update.fork_id);
+                self.on_node_record_update(
+                    update.node_record,
+                    update.fork_id,
+                    DiscoverySource::VerifiedEndpoint,
+                );
             }
 
             while let Some(Poll::Ready(ip)) =
@@ -527,7 +565,7 @@ impl Stream for Discovery {
     type Item = DiscoveryEvent;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(Some(ready!(self.get_mut().poll(cx))))
+        Poll::Ready(Some(ready!(self.get_mut().poll(cx)).event))
     }
 }
 
@@ -571,6 +609,36 @@ mod tests {
         net::{Ipv4Addr, Ipv6Addr, SocketAddrV4},
         time::Duration,
     };
+
+    #[test]
+    fn verified_endpoint_supersedes_cached_discv4_discovery() {
+        let mut discovery = Discovery::noop();
+        discovery.discovered_nodes = LruMap::new(8);
+        let referred = NodeRecord {
+            address: Ipv4Addr::LOCALHOST.into(),
+            tcp_port: 9,
+            udp_port: 30303,
+            id: PeerId::random(),
+        };
+        let verified = NodeRecord { tcp_port: 30303, ..referred };
+        discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
+        discovery.on_node_record_update(verified, None, DiscoverySource::VerifiedEndpoint);
+        discovery.on_discv4_update(DiscoveryUpdate::Removed(referred.id));
+        discovery.on_discv4_update(DiscoveryUpdate::Added(referred));
+
+        assert_eq!(discovery.queued_events.len(), 2);
+        assert_eq!(discovery.queued_events[0].source, DiscoverySource::Discv4);
+        let endpoint = &discovery.queued_events[1];
+        assert_eq!(endpoint.source, DiscoverySource::VerifiedEndpoint);
+        assert_eq!(
+            endpoint.event,
+            DiscoveryEvent::NewNode(DiscoveredEvent::EventQueued {
+                peer_id: verified.id,
+                addr: PeerAddr::new(verified.tcp_addr(), Some(verified.udp_addr())),
+                fork_id: None,
+            })
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_discovery_setup() {

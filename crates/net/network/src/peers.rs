@@ -939,6 +939,24 @@ impl PeersManager {
         self.add_peer_kind(peer_id, None, addr, fork_id)
     }
 
+    /// Legacy discv4 events cannot establish a changed endpoint for a known peer.
+    pub(crate) fn add_discv4_peer(
+        &mut self,
+        peer_id: PeerId,
+        addr: PeerAddr,
+        fork_id: Option<ForkId>,
+    ) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) &&
+            !(peer.state.is_incoming() && peer.remove_after_disconnect)
+        {
+            if let Some(fork_id) = fork_id {
+                peer.fork_id = Some(Box::new(fork_id));
+            }
+        } else {
+            self.add_peer(peer_id, addr, fork_id);
+        }
+    }
+
     /// Marks the given peer as trusted.
     pub(crate) fn add_trusted_peer_id(&mut self, peer_id: PeerId) {
         self.trusted_peer_ids.insert(peer_id);
@@ -1682,6 +1700,29 @@ mod tests {
         time::Duration,
     };
     use url::Host;
+
+    #[tokio::test]
+    async fn discv4_discovery_preserves_known_dial_addresses() {
+        let mut peers = PeersManager::default();
+        let original = PeerAddr::from_tcp("127.0.0.1:30303".parse().unwrap());
+        let referred = PeerAddr::from_tcp("127.0.0.1:9".parse().unwrap());
+        let relayed = PeerAddr::from_tcp("127.0.0.2:30303".parse().unwrap());
+        let fork = ForkId { hash: ForkHash([1; 4]), next: 0 };
+        for kind in [PeerKind::Basic, PeerKind::Static, PeerKind::Trusted] {
+            let id = PeerId::random();
+            peers.add_peer_kind(id, Some(kind), original, None);
+            peers.add_discv4_peer(id, referred, None);
+            peers.add_discv4_peer(id, relayed, Some(fork));
+            assert_eq!(peers.peers[&id].addr, original);
+            assert_eq!(peers.peers[&id].fork_id.as_deref(), Some(&fork));
+
+            peers.add_peer(id, relayed, Some(fork));
+            assert_eq!(peers.peers[&id].addr, relayed);
+        }
+        let unknown = PeerId::random();
+        peers.add_discv4_peer(unknown, referred, None);
+        assert_eq!(peers.peers[&unknown].addr, referred);
+    }
 
     use crate::{
         error::SessionError,

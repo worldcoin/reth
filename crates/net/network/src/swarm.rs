@@ -1,5 +1,6 @@
 use crate::{
     budget::DEFAULT_BUDGET_PRIORITIZED_EVENTS,
+    discovery::DiscoverySource,
     listener::{ConnectionListener, ListenerEvent},
     message::PeerMessage,
     peers::{InboundConnectionError, PeersManager},
@@ -265,7 +266,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
             }
             StateAction::PeerAdded(peer_id) => return Some(SwarmEvent::PeerAdded(peer_id)),
             StateAction::PeerRemoved(peer_id) => return Some(SwarmEvent::PeerRemoved(peer_id)),
-            StateAction::DiscoveredNode { peer_id, addr, fork_id } => {
+            StateAction::DiscoveredNode { peer_id, addr, fork_id, source } => {
                 if self.is_shutting_down() {
                     return None
                 }
@@ -282,12 +283,19 @@ impl<N: NetworkPrimitives> Swarm<N> {
                     None => !enforce,
                 };
                 if allow {
-                    self.peers_mut().add_peer(peer_id, addr, fork_id);
+                    match source {
+                        DiscoverySource::Discv4 => {
+                            self.peers_mut().add_discv4_peer(peer_id, addr, fork_id)
+                        }
+                        DiscoverySource::VerifiedEndpoint => {
+                            self.peers_mut().add_peer(peer_id, addr, fork_id)
+                        }
+                    }
                 }
             }
             StateAction::DiscoveredEnrForkId { peer_id, addr, fork_id } => {
                 if self.sessions.is_valid_fork_id(fork_id) {
-                    self.peers_mut().add_peer(peer_id, addr, Some(fork_id));
+                    self.peers_mut().add_discv4_peer(peer_id, addr, Some(fork_id));
                 } else {
                     trace!(target: "net", ?peer_id, remote_fork_id=?fork_id, our_fork_id=?self.sessions.fork_id(), "fork id mismatch, removing peer");
                     self.peers_mut().remove_peer(peer_id);
