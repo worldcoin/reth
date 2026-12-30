@@ -1,6 +1,7 @@
 use alloy_consensus::Header;
 use alloy_eips::{
-    eip2718::Encodable2718, eip7910::EthConfig, eip7928::BlockAccessList, BlockNumberOrTag,
+    eip2718::Encodable2718, eip7825::MAX_TX_GAS_LIMIT_OSAKA, eip7910::EthConfig,
+    eip7928::BlockAccessList, BlockNumberOrTag,
 };
 use alloy_primitives::{bytes, keccak256, Address, Bytes, B256, U256};
 use alloy_provider::{
@@ -390,7 +391,7 @@ async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     assert_eq!(frame.state_gas_used, Some(state_gas.state_gas_used));
     assert_eq!(frame.gas_refund, Some(state_gas.gas_refund));
     assert!(frame.struct_logs.iter().any(|log| log.state_gas_cost.is_some()));
-    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_some()));
+    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_none()));
 
     let GethTrace::CallTracer(frame) = provider
         .debug_trace_transaction(
@@ -405,6 +406,21 @@ async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     assert_eq!(frame.execution_gas_used, Some(U256::from(state_gas.execution_gas_used)));
     assert_eq!(frame.state_gas_used, Some(U256::from(state_gas.state_gas_used)));
     assert_eq!(frame.gas_refund, Some(U256::from(state_gas.gas_refund)));
+
+    let with_reservoir = GasWaster::deploy_builder(&provider, U256::ONE)
+        .gas(MAX_TX_GAS_LIMIT_OSAKA + 1_000_000)
+        .send()
+        .await?;
+    let with_reservoir_hash = *with_reservoir.tx_hash();
+    node.advance_block().await?;
+    with_reservoir.successful_receipt().await?;
+    let GethTrace::Default(frame) = provider
+        .debug_trace_transaction(with_reservoir_hash, GethDebugTracingOptions::default())
+        .await?
+    else {
+        panic!("expected default trace")
+    };
+    assert!(frame.struct_logs.iter().any(|log| log.state_gas_reservoir.is_some_and(|gas| gas > 0)));
 
     Ok(())
 }
