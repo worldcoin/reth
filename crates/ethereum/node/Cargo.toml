@@ -117,6 +117,7 @@ account-ext = [
     "reth-evm/account-ext",
     "alloy-genesis/account-ext",
     "alloy-rpc-types-eth/account-ext",
+    "alloy-rpc-types-trace/account-ext",
     "reth-primitives-traits/account-ext",
     "reth-stages-types/account-ext",
     "reth-rpc/account-ext",
