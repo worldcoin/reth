@@ -124,6 +124,21 @@ where
         self.inner.blocking_task_guard.clone().acquire_owned().await
     }
 
+    /// Keep the I/O permit with the blocking task if the caller drops the request.
+    async fn read_raw_blocking<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Eth::Provider) -> reth_errors::ProviderResult<R> + Send + 'static,
+    ) -> RpcResult<R> {
+        let eth = self.eth_api();
+        let permit =
+            eth.acquire_owned_blocking_io().await.map_err(|_| EthApiError::InternalEthError)?;
+        let task = eth.spawn_blocking_io(move |eth| {
+            let _permit = permit;
+            Ok(read(eth.provider()))
+        });
+        task.await.map_err(Into::into)?.to_rpc_result()
+    }
+
     /// Traces every transaction of a block through the block executor, see
     /// [`Call::block_executor`](reth_rpc_eth_api::helpers::Call::block_executor).
     async fn trace_block(
@@ -917,14 +932,15 @@ where
 
     /// Handler for `debug_getRawBlock`
     async fn raw_block(&self, block_id: BlockId) -> RpcResult<Bytes> {
-        let block = self
-            .provider()
-            .block_by_id(block_id)
-            .to_rpc_result()?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?;
-        let mut res = Vec::new();
-        block.encode(&mut res);
-        Ok(res.into())
+        self.read_raw_blocking(move |provider| {
+            Ok(provider.block_by_id(block_id)?.map(|block| {
+                let mut bytes = Vec::new();
+                block.encode(&mut bytes);
+                bytes.into()
+            }))
+        })
+        .await?
+        .ok_or_else(|| EthApiError::HeaderNotFound(block_id).into())
     }
 
     /// Handler for `debug_getRawBlockAccessList`
@@ -948,24 +964,26 @@ where
     /// Handler for `debug_getRawTransactions`
     /// Returns the bytes of the transaction for the given hash.
     async fn raw_transactions(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
-        let block: RecoveredBlock<BlockTy<Eth::Primitives>> = self
-            .provider()
-            .block_with_senders_by_id(block_id, TransactionVariant::NoHash)
-            .to_rpc_result()?
-            .unwrap_or_default();
-        Ok(block.into_transactions_recovered().map(|tx| tx.encoded_2718().into()).collect())
+        self.read_raw_blocking(move |provider| {
+            let block = provider.block_with_senders_by_id(block_id, TransactionVariant::NoHash)?;
+            let txs = block.unwrap_or_default().into_transactions_recovered();
+            Ok(txs.map(|tx| tx.encoded_2718().into()).collect())
+        })
+        .await
     }
 
     /// Handler for `debug_getRawReceipts`
     async fn raw_receipts(&self, block_id: BlockId) -> RpcResult<Vec<Bytes>> {
-        Ok(self
-            .provider()
-            .receipts_by_block_id(block_id)
-            .to_rpc_result()?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?
-            .into_iter()
-            .map(|receipt| ReceiptWithBloom::from(receipt).encoded_2718().into())
-            .collect())
+        self.read_raw_blocking(move |provider| {
+            Ok(provider.receipts_by_block_id(block_id)?.map(|receipts| {
+                receipts
+                    .into_iter()
+                    .map(|receipt| ReceiptWithBloom::from(receipt).encoded_2718().into())
+                    .collect()
+            }))
+        })
+        .await?
+        .ok_or_else(|| EthApiError::HeaderNotFound(block_id).into())
     }
 
     /// Handler for `debug_getBadBlocks`
@@ -1647,21 +1665,100 @@ impl JsTraceInterrupt {
 mod tests {
     use super::*;
     use crate::{eth::helpers::types::EthRpcConverter, EthApi};
+    use alloy_consensus::{Block, TxLegacy};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{keccak256, U256};
+    use alloy_primitives::{keccak256, Signature, U256};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
+    use reth_ethereum_primitives::{Receipt, Transaction, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::StorageEntry;
     use reth_provider::test_utils::{
-        create_test_provider_factory, create_test_provider_factory_with_chain_spec, NoopProvider,
+        create_test_provider_factory, create_test_provider_factory_with_chain_spec,
+        MockEthProvider, NoopProvider,
     };
-    use reth_rpc_eth_api::EthApiServer;
+    use reth_rpc_eth_api::{helpers::SpawnBlocking, EthApiServer};
     use reth_transaction_pool::test_utils::testing_pool;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
+    use std::{sync::mpsc, time::Duration};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn raw_block_reads_wait_for_blocking_io_permits() {
+        let provider = MockEthProvider::default();
+        let tx = TransactionSigned::new_unhashed(
+            Transaction::Legacy(TxLegacy::default()),
+            Signature::test_signature(),
+        );
+        let mut block = Block::<TransactionSigned>::default();
+        block.header.number = 1;
+        block.body.transactions.push(tx.clone());
+        let receipt = Receipt::default();
+        let id = BlockId::number(block.header.number);
+        provider.add_receipts(block.header.number, vec![receipt.clone()]);
+        provider.add_block(block.header.hash_slow(), block.clone());
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider,
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::mainnet(),
+        )
+        .build();
+        let debug_api = DebugApi::new(
+            eth_api.clone(),
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let guard = eth_api.blocking_io_task_guard();
+        let permits = guard.available_permits();
+        let held = guard.try_acquire_many(permits.try_into().unwrap()).unwrap();
+        let mut reads = std::pin::pin!(async {
+            futures::join!(
+                debug_api.raw_block(id),
+                debug_api.raw_transactions(id),
+                debug_api.raw_receipts(id),
+            )
+        });
+        assert!(futures::poll!(&mut reads).is_pending());
+        drop(held);
+        assert_eq!(guard.available_permits(), permits - 3);
+
+        let (raw, transactions, receipts) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), reads).await.unwrap();
+        assert_eq!(raw.unwrap(), alloy_rlp::encode(block));
+        assert_eq!(transactions.unwrap(), [tx.encoded_2718()]);
+        assert_eq!(receipts.unwrap(), [ReceiptWithBloom::from(receipt).encoded_2718()]);
+        assert_eq!(guard.available_permits(), permits);
+
+        let (entered, running) = oneshot::channel();
+        let (finish, release) = mpsc::sync_channel(1);
+        let debug_api = debug_api.clone();
+        let request = tokio::spawn(async move {
+            debug_api
+                .read_raw_blocking(move |_| {
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(guard.available_permits(), permits - 1);
+        finish.send(()).unwrap();
+        let _all_permits = tokio::time::timeout(
+            Duration::from_secs(5),
+            guard.acquire_many(permits.try_into().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn trace_call_out_of_range_block_error() {
