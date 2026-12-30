@@ -1748,10 +1748,10 @@ mod tests {
         test_utils::{
             testing_pool, MockTransaction, MockTransactionFactory, TestPool, TestPoolBuilder,
         },
-        validate::ValidTransaction,
-        BlockInfo, FullTransactionEvent, PoolConfig, SubPool, SubPoolLimit, TransactionEvent,
-        TransactionListenerKind, TransactionOrigin, TransactionPool, TransactionPoolExt,
-        TransactionValidationOutcome, ValidPoolTransaction, U256,
+        validate::{ValidTransaction, AUTHORITY_BOOKKEEPING_SIZE},
+        BlockInfo, FullTransactionEvent, PoolConfig, PoolTransaction, SubPool, SubPoolLimit,
+        TransactionEvent, TransactionListenerKind, TransactionOrigin, TransactionPool,
+        TransactionPoolExt, TransactionValidationOutcome, ValidPoolTransaction, U256,
     };
     use alloy_consensus::Transaction;
     use alloy_eips::{
@@ -1760,6 +1760,7 @@ mod tests {
     };
     use alloy_primitives::{Address, B256};
     use futures_util::{FutureExt, StreamExt};
+    use reth_primitives_traits::InMemorySize;
     use std::sync::Arc;
     use tokio::sync::mpsc::error::TryRecvError;
 
@@ -2104,6 +2105,38 @@ mod tests {
 
         let identifiers = test_pool.identifiers.read();
         assert_eq!(identifiers.sender_id(&auth), Some(SenderId::from(1)));
+    }
+
+    #[test]
+    fn subpool_size_charges_authority_bookkeeping() {
+        let pool = testing_pool();
+        let tx = MockTransaction::eip7702();
+        let hash = *tx.hash();
+        let tx_size = tx.size();
+        let authorities = (1..=3).map(Address::with_last_byte).collect::<Vec<_>>();
+        let expected = tx_size + authorities.len() * AUTHORITY_BOOKKEEPING_SIZE;
+        pool.pool
+            .add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::MAX,
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction: ValidTransaction::Valid(tx),
+                    propagate: true,
+                    authorities: Some(authorities),
+                }],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        let subpool_bytes = || {
+            let size = pool.pool.size();
+            size.pending_size + size.basefee_size + size.queued_size + size.blob_size
+        };
+        assert_eq!(subpool_bytes(), expected);
+        pool.pool.remove_transactions(vec![hash]);
+        assert_eq!(subpool_bytes(), 0);
     }
 
     #[test]
